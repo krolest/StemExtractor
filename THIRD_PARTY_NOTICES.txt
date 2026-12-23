@@ -1,0 +1,15 @@
+StemExtractor bundles or downloads the following open-source components.
+
+- audio-separator (MIT) https://github.com/nomadkaraoke/python-audio-separator
+- Ultimate Vocal Remover / MDX-Net models (MIT code; model licenses per author) https://github.com/Anjok07/ultimatevocalremovergui
+- Demucs (MIT) https://github.com/facebookresearch/demucs
+- RoFormer models (BS-RoFormer / MelBand RoFormer) by their respective authors; downloaded on first use
+- Music-Source-Separation-Training (MSST) https://github.com/ZFTurbo/Music-Source-Separation-Training (reference only, not bundled)
+- PyTorch (BSD-3), ONNX Runtime (MIT), librosa (ISC), NumPy, SciPy, SoundFile
+- FFmpeg (LGPL/GPL build from BtbN or gyan.dev; separate executable in the bin folder) https://ffmpeg.org
+- tkinterdnd2 (MIT)
+- Microsoft Visual C++ Redistributable (installed only if missing)
+
+Separation models are NOT inside the installer. They are downloaded once, on first use, to
+%LOCALAPPDATA%\StemExtractor\models. Check each model's license before commercial use of the output.
+MVSEP (https://mvsep.com) is a third-party cloud service; its algorithms are used only if you enable the optional adapter and supply your own API token.

@@ -1,0 +1,6 @@
+# Runtime dependencies (Windows, Python 3.11).
+# audio-separator is pinned to the version the separation tests were run with
+# (MDX-Net, Demucs and RoFormer presets, Linux + frozen bundle). Everything it pulls in floats.
+audio-separator[cpu]==0.49.1
+tkinterdnd2>=0.4.2
+requests>=2.31
