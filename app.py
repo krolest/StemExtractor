@@ -232,16 +232,20 @@ def run_gui() -> int:
             right = ttk.LabelFrame(f, text="2. What to extract", padding=6)
             right.grid(row=1, column=1, sticky="nsew", pady=6)
             right.columnconfigure(0, weight=1)
+            self.cat_var = tk.StringVar()
+            self.cat_combo = ttk.Combobox(right, textvariable=self.cat_var, state="readonly", width=60)
+            self.cat_combo.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+            self.cat_combo.bind("<<ComboboxSelected>>", lambda e: self._fill_group(first=True))
             self.preset_var = tk.StringVar()
             self.preset_combo = ttk.Combobox(right, textvariable=self.preset_var, state="readonly", width=60)
-            self.preset_combo.grid(row=0, column=0, sticky="ew")
+            self.preset_combo.grid(row=1, column=0, sticky="ew")
             self.preset_combo.bind("<<ComboboxSelected>>", lambda e: self._on_preset())
             self.preset_info = ttk.Label(right, wraplength=380, justify="left")
-            self.preset_info.grid(row=1, column=0, sticky="ew", pady=4)
+            self.preset_info.grid(row=2, column=0, sticky="ew", pady=4)
             self.stem_frame = ttk.LabelFrame(right, text="Stems to keep", padding=4)
-            self.stem_frame.grid(row=2, column=0, sticky="ew", pady=4)
+            self.stem_frame.grid(row=3, column=0, sticky="ew", pady=4)
             fr = ttk.Frame(right)
-            fr.grid(row=3, column=0, sticky="ew", pady=2)
+            fr.grid(row=4, column=0, sticky="ew", pady=2)
             fr.columnconfigure(1, weight=1)
             ttk.Label(fr, text="Save as:").grid(row=0, column=0, sticky="w")
             self.fmt_var = tk.StringVar(value=self.cfg.format_name)
@@ -315,11 +319,27 @@ def run_gui() -> int:
         # -- presets -------------------------------------------------------
         def _fill_presets(self):
             self.cloud_on = self.mv_var.get() if hasattr(self, "mv_var") else self.cfg.mvsep_enabled
-            self.visible = mr.presets(include_cloud=self.cloud_on)
-            labels = [self._label(p) for p in self.visible]
-            self.preset_combo["values"] = labels
-            cur = next((i for i, p in enumerate(self.visible) if p.id == self.cfg.last_preset), 0)
-            self.preset_combo.current(cur)
+            # keep whatever is selected now (this also runs when the model list arrives or cloud is toggled)
+            keep = None
+            if getattr(self, "visible", None) and 0 <= self.preset_combo.current() < len(self.visible):
+                keep = self.visible[self.preset_combo.current()].id
+            keep = keep or self.cfg.last_preset
+            try:
+                keep_group = mr.get_preset(keep).group
+            except KeyError:
+                keep, keep_group = None, None
+            cats = mr.groups(include_cloud=self.cloud_on)
+            self.cat_combo["values"] = cats
+            self.cat_var.set(keep_group if keep_group in cats else cats[0])
+            self._fill_group(keep=keep)
+
+        def _fill_group(self, first=False, keep=None):
+            self.visible = mr.presets_in_group(self.cat_var.get(), include_cloud=self.cloud_on)
+            self.preset_combo["values"] = [self._label(p) for p in self.visible]
+            idx = 0
+            if keep and not first:
+                idx = next((i for i, p in enumerate(self.visible) if p.id == keep), 0)
+            self.preset_combo.current(idx)
             self._on_preset()
 
         def _label(self, p):
@@ -336,8 +356,11 @@ def run_gui() -> int:
             for w in self.stem_frame.winfo_children():
                 w.destroy()
             self.stem_vars = {}
+            saved = [x.lower() for x in self.cfg.selected_stems]
+            # a saved choice that matches none of this preset's stems (different model) means "keep all"
+            use_saved = bool(saved) and any(s.lower() in saved for s in p.stems)
             for i, s in enumerate(p.stems):
-                v = tk.BooleanVar(value=(not self.cfg.selected_stems) or s.lower() in [x.lower() for x in self.cfg.selected_stems])
+                v = tk.BooleanVar(value=(not use_saved) or s.lower() in saved)
                 self.stem_vars[s] = v
                 ttk.Checkbutton(self.stem_frame, text=s, variable=v).grid(row=i // 3, column=i % 3, sticky="w", padx=6)
             if hasattr(self, "sep_var"):

@@ -131,7 +131,10 @@ def _no_window():
 def parse_stem(filename: str) -> str:
     """audio-separator names files like 'Song_(Vocals)_model.wav' -> 'Vocals'."""
     m = re.search(r"\(([^()]+)\)", Path(filename).stem)
-    return m.group(1).strip() if m else "Stem"
+    if not m:
+        return "Stem"
+    name = m.group(1).strip()
+    return name[:1].upper() + name[1:]
 
 
 def export_stem(src_wav: str, dest_dir: str, track: str, stem: str, model: str,
