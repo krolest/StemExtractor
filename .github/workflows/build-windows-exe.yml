@@ -120,6 +120,11 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "GPU pack install failed (exit $($p.ExitCode))" }
           $inst = Get-Content gpu-install.json -Raw | ConvertFrom-Json
           if ($inst.torch -notlike '*cu128*') { throw "Unexpected PyTorch build: $($inst.torch)" }
+          Get-Content gpu-install.log -TotalCount 8 | Write-Host
+          # The fix for Windows error 448: Python must come from the embeddable package, not uv's linked Python.
+          if (-not (Test-Path "$env:LOCALAPPDATA\StemExtractor\gpu\py\python.exe")) { throw "GPU pack did not use the embedded Python" }
+          if (Test-Path "$env:LOCALAPPDATA\StemExtractor\gpu\env") { throw "GPU pack fell back to the uv-managed Python" }
+          if (Select-String -Path gpu-install.log -Pattern 'Embedded Python failed' -Quiet) { throw "Embedded Python setup failed and fell back" }
           # The runner has no NVIDIA card, so the helper runs on the CPU. This still exercises the helper
           # process, its messages, CUDA PyTorch + ONNX Runtime GPU and every file that must be bundled.
           foreach ($preset in 'vocals-fast','stems-4-fast') {
