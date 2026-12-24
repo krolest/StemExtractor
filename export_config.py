@@ -60,6 +60,7 @@ class ExportConfig:
     mvsep_token: str = ""
     mvsep_sep_types: Dict[str, int] = field(default_factory=dict)  # preset id -> MVSEP sep_type
     last_preset: str = "vocals-balanced"
+    use_gpu: bool = True                 # only has an effect once GPU support is installed
 
     def validate(self) -> None:
         if self.format_name not in FORMATS:
@@ -105,9 +106,12 @@ def save_config(cfg: ExportConfig) -> None:
 
 # ---------------------------------------------------------------- FFmpeg ----
 
-def find_ffmpeg() -> Optional[str]:
-    """Return the ffmpeg executable: bundled copy first, then PATH."""
-    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+def find_tool(name: str) -> Optional[str]:
+    """Find a bundled helper program (ffmpeg, uv ...): env override, bundled copy, then PATH."""
+    override = os.environ.get("STEMEXTRACTOR_" + name.upper())
+    if override and Path(override).is_file():
+        return override
+    exe = f"{name}.exe" if os.name == "nt" else name
     candidates = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
@@ -119,7 +123,12 @@ def find_ffmpeg() -> Optional[str]:
         if c.is_file():
             return str(c)
     from shutil import which
-    return which("ffmpeg")
+    return which(name)
+
+
+def find_ffmpeg() -> Optional[str]:
+    """Return the ffmpeg executable: bundled copy first, then PATH."""
+    return find_tool("ffmpeg")
 
 
 def _no_window():

@@ -67,6 +67,15 @@ jobs:
           & bin\ffmpeg.exe -version | Select-Object -First 1
           & bin\ffprobe.exe -version | Select-Object -First 1
 
+      - name: Add uv to bin/ (builds the optional NVIDIA GPU environment on the user's PC)
+        shell: pwsh
+        run: |
+          $zip = ".cache\uv.zip"
+          Invoke-WebRequest "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip" -OutFile $zip -UseBasicParsing
+          Expand-Archive $zip -DestinationPath .cache\uv -Force
+          Copy-Item .cache\uv\uv.exe bin\uv.exe -Force
+          & bin\uv.exe --version
+
       - name: Download Microsoft Visual C++ runtime (bundled in the installer)
         shell: pwsh
         run: |
@@ -99,6 +108,31 @@ jobs:
           if (-not $ok) { throw "Separation smoke test failed" }
           Get-ChildItem smoke-out -Recurse -File | Format-Table Name, Length
           if ((Get-ChildItem smoke-out -Recurse -Filter *.flac).Count -lt 2) { throw "Expected at least 2 FLAC stems" }
+
+      - name: Smoke test 2b - NVIDIA GPU pack (download, install, run the GPU helper on the CPU, remove)
+        shell: pwsh
+        run: |
+          $exe = "dist\StemExtractor\StemExtractor.exe"
+          $p = Start-Process $exe -ArgumentList '--install-gpu','--force','--log','gpu-install.log','--result','gpu-install.json' -Wait -PassThru
+          if (Test-Path gpu-install.log) { Get-Content gpu-install.log -Tail 25 | Write-Host }
+          if (Test-Path gpu-install.json) { Get-Content gpu-install.json -Raw | Write-Host }
+          if ($p.ExitCode -ne 0) { throw "GPU pack install failed (exit $($p.ExitCode))" }
+          $inst = Get-Content gpu-install.json -Raw | ConvertFrom-Json
+          if ($inst.torch -notlike '*cu128*') { throw "Unexpected PyTorch build: $($inst.torch)" }
+          # The runner has no NVIDIA card, so the helper runs on the CPU. This still exercises the helper
+          # process, its messages, CUDA PyTorch + ONNX Runtime GPU and every file that must be bundled.
+          foreach ($preset in 'vocals-fast','stems-4-fast') {
+            Remove-Item "gpu-out-$preset", "gpu-$preset.json" -Recurse -Force -ErrorAction SilentlyContinue
+            $r = Start-Process $exe -ArgumentList '--separate','smoke-input.wav','--preset',$preset,'--out',"gpu-out-$preset",'--format','"FLAC 16-bit"','--force-worker','--result',"gpu-$preset.json" -Wait -PassThru
+            if (Test-Path "gpu-$preset.json") { Get-Content "gpu-$preset.json" -Raw | Write-Host }
+            if ($r.ExitCode -ne 0) { throw "Helper separation failed for $preset" }
+            $j = Get-Content "gpu-$preset.json" -Raw | ConvertFrom-Json
+            if (-not $j.via_worker) { throw "$preset did not run through the GPU helper" }
+          }
+          $rm = Start-Process $exe -ArgumentList '--remove-gpu','--result','gpu-remove.json' -Wait -PassThru
+          if ($rm.ExitCode -ne 0) { throw "GPU pack removal failed" }
+          if (Test-Path "$env:LOCALAPPDATA\StemExtractor\gpu") { throw "GPU folder still exists after removal" }
+          Write-Host "GPU pack install / helper / removal OK"
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress

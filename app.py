@@ -43,6 +43,7 @@ def _fix_std_streams():
 _fix_std_streams()
 
 import export_config as ec          # noqa: E402
+import gpu_runtime as gr            # noqa: E402
 import model_registry as mr         # noqa: E402
 import separator as sp              # noqa: E402
 
@@ -123,6 +124,24 @@ def run_selftest() -> int:
         return f"Tk {tk.TkVersion}"
     check("tk window", tk_ok)
     check("tkinterdnd2 (drag & drop)", lambda: __import__("tkinterdnd2").TkinterDnD)
+
+    def uv_ok():
+        import subprocess
+        p = ec.find_tool("uv")
+        if not p:
+            raise RuntimeError("uv (GPU installer helper) not found")
+        return subprocess.run([p, "--version"], capture_output=True, text=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+    check("uv (GPU installer helper)", uv_ok)
+
+    def worker_ok():
+        d = gr.worker_script().parent
+        missing = [n for n in ("app.py", "export_config.py", "model_registry.py", "separator.py", "gpu_runtime.py")
+                   if not (d / n).is_file()]
+        if missing:
+            raise RuntimeError(f"GPU helper sources missing in {d}: {missing}")
+        return str(d)
+    check("GPU helper sources", worker_ok)
     report["ok"] = ok
     _write_result(report)
     return 0 if ok else 1
@@ -135,13 +154,18 @@ def run_cli_separate() -> int:
     cfg.output_dir = _arg("--out", cfg.output_dir)
     cfg.format_name = _arg("--format", cfg.format_name)
     cfg.selected_stems = []
+    if "--cpu" in sys.argv:
+        cfg.use_gpu = False
+    if "--force-worker" in sys.argv:                   # test switch: use the GPU helper even without a usable card
+        os.environ["STEMEXTRACTOR_FORCE_WORKER"] = "1"
     messages = []
     s = sp.StemSeparator(cfg, progress=lambda f, m: messages.append(m))
     try:
         files = s.process_file(src, preset)
         sizes = {f: os.path.getsize(f) for f in files}
         _write_result({"ok": bool(files) and all(v > 1000 for v in sizes.values()),
-                       "preset": preset.id, "files": sizes, "messages": messages[-6:]})
+                       "preset": preset.id, "files": sizes, "device": s.last_device,
+                       "via_worker": s.last_via_worker, "messages": messages[-6:]})
         return 0 if files and all(v > 1000 for v in sizes.values()) else 1
     except Exception as exc:                          # noqa: BLE001
         _write_result({"ok": False, "error": f"{type(exc).__name__}: {exc}",
@@ -149,6 +173,71 @@ def run_cli_separate() -> int:
         return 1
     finally:
         s.close()
+
+
+def run_gpu_check() -> int:
+    """Runs INSIDE the GPU environment: what can PyTorch / ONNX Runtime do here?"""
+    rep = {"torch": "", "cuda": "", "cuda_available": False, "device": "", "cuda_error": "",
+           "ort": "", "ort_providers": []}
+    try:
+        import torch
+        rep["torch"], rep["cuda"] = torch.__version__, torch.version.cuda or ""
+        try:
+            if torch.cuda.is_available():
+                rep["device"] = torch.cuda.get_device_name(0)
+                x = torch.ones(4, device="cuda") * 2          # a real operation, not just "is_available"
+                torch.cuda.synchronize()
+                if float(x.sum()) != 8.0:
+                    raise RuntimeError("GPU arithmetic gave a wrong result")
+                rep["cuda_available"] = True
+            else:
+                rep["cuda_error"] = "PyTorch does not see an NVIDIA GPU (driver missing or too old?)"
+        except Exception as exc:                          # noqa: BLE001
+            rep["cuda_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        try:
+            import onnxruntime as ort
+            if hasattr(ort, "preload_dlls"):
+                ort.preload_dlls()
+            rep["ort"], rep["ort_providers"] = ort.__version__, ort.get_available_providers()
+        except Exception as exc:                          # noqa: BLE001
+            rep["ort_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        import onnx2torch, audio_separator.separator      # noqa: F401,E401  (what the models need)
+    except Exception as exc:                              # noqa: BLE001
+        rep["import_error"] = f"{type(exc).__name__}: {exc}"[:400]
+    _write_result(rep)
+    return 0
+
+
+def run_install_gpu() -> int:
+    logf = _arg("--log")
+    fh = open(logf, "a", encoding="utf-8") if logf else None
+
+    def log(msg):
+        print(msg, flush=True)
+        if fh:
+            fh.write(msg + "\n")
+            fh.flush()
+    try:
+        info = gr.install_pack(log, lambda f, m: log(f"[{int(f * 100):3d}%] {m}"), require_gpu="--force" not in sys.argv)
+        _write_result({"ok": True, **info})
+        return 0
+    except Exception as exc:                              # noqa: BLE001
+        log(f"FAILED: {type(exc).__name__}: {exc}")
+        _write_result({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        return 1
+    finally:
+        if fh:
+            fh.close()
+
+
+def run_remove_gpu() -> int:
+    try:
+        gr.remove_pack()
+        _write_result({"ok": True, "installed": gr.pack_status()["installed"]})
+        return 0
+    except Exception as exc:                              # noqa: BLE001
+        _write_result({"ok": False, "error": str(exc)})
+        return 1
 
 
 # ----------------------------------------------------------------- GUI ----
@@ -177,9 +266,12 @@ def run_gui() -> int:
             self.worker: threading.Thread | None = None
             self.catalog: set = set()
             self.stem_vars: dict[str, tk.BooleanVar] = {}
+            self.gpu_cancel = threading.Event()
+            self.gpu_busy = False
             self._build()
             self.after(100, self._poll)
             threading.Thread(target=self._load_catalog, daemon=True).start()
+            self._refresh_gpu_status()
 
         # -- layout --------------------------------------------------------
         def _build(self):
@@ -192,12 +284,15 @@ def run_gui() -> int:
             nb.pack(fill="both", expand=True, padx=8, pady=8)
             self.main = ttk.Frame(nb, padding=8)
             self.settings = ttk.Frame(nb, padding=12)
+            self.gpu_tab = ttk.Frame(nb, padding=12)
             self.about = ttk.Frame(nb, padding=12)
             nb.add(self.main, text="Separate")
             nb.add(self.settings, text="Settings")
+            nb.add(self.gpu_tab, text="NVIDIA GPU")
             nb.add(self.about, text="Models & About")
             self._build_main()
             self._build_settings()
+            self._build_gpu()
             self._build_about()
 
         def _build_main(self):
@@ -298,6 +393,120 @@ def run_gui() -> int:
                            "algorithm on mvsep.com/en/algorithms. MVSEP has its own usage limits and terms.").grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
             ttk.Button(f, text="Save settings", command=self.save_settings).grid(row=3, column=0, sticky="w")
 
+        def _build_gpu(self):
+            f = self.gpu_tab
+            f.columnconfigure(0, weight=1)
+            f.rowconfigure(6, weight=1)
+            ttk.Label(f, text="NVIDIA GPU acceleration (optional)", font=("Segoe UI", 11, "bold")).grid(row=0, column=0, sticky="w")
+            ttk.Label(f, wraplength=820, justify="left",
+                      text="Runs the separation models on your NVIDIA graphics card (RTX, or GTX 16 series and newer), "
+                           "usually several times faster than the processor. It is a one-time download and only changes "
+                           "how fast songs are processed. If anything goes wrong, StemExtractor falls back to the "
+                           "processor by itself.").grid(row=1, column=0, sticky="w", pady=(4, 8))
+            self.gpu_status = tk.StringVar(value="Checking your graphics card ...")
+            ttk.Label(f, textvariable=self.gpu_status, wraplength=820, justify="left").grid(row=2, column=0, sticky="w", pady=4)
+            self.use_gpu_var = tk.BooleanVar(value=self.cfg.use_gpu)
+            ttk.Checkbutton(f, text="Use my NVIDIA GPU when it is available", variable=self.use_gpu_var,
+                            command=self._save_gpu_pref).grid(row=3, column=0, sticky="w", pady=4)
+            row = ttk.Frame(f)
+            row.grid(row=4, column=0, sticky="w", pady=6)
+            self.gpu_install_btn = ttk.Button(row, text=f"Download GPU support (about {gr.DOWNLOAD_GB:.0f} GB)", command=self.install_gpu, state="disabled")
+            self.gpu_install_btn.pack(side="left")
+            self.gpu_cancel_btn = ttk.Button(row, text="Cancel", command=lambda: self.gpu_cancel.set(), state="disabled")
+            self.gpu_cancel_btn.pack(side="left", padx=4)
+            self.gpu_check_btn = ttk.Button(row, text="Check again", command=self.check_gpu_again)
+            self.gpu_check_btn.pack(side="left", padx=4)
+            self.gpu_remove_btn = ttk.Button(row, text="Remove GPU support", command=self.remove_gpu, state="disabled")
+            self.gpu_remove_btn.pack(side="left", padx=4)
+            self.gpu_bar = ttk.Progressbar(f, mode="indeterminate")
+            self.gpu_bar.grid(row=5, column=0, sticky="ew", pady=4)
+            self.gpu_log = tk.Text(f, height=10, state="disabled", wrap="word")
+            self.gpu_log.grid(row=6, column=0, sticky="nsew", pady=(4, 0))
+
+        def _gpu_log(self, text):
+            self.gpu_log.configure(state="normal")
+            self.gpu_log.insert("end", text + "\n")
+            self.gpu_log.see("end")
+            self.gpu_log.configure(state="disabled")
+
+        def _save_gpu_pref(self):
+            self.cfg.use_gpu = self.use_gpu_var.get()
+            ec.save_config(self.cfg)
+
+        def _refresh_gpu_status(self):
+            def job():
+                try:
+                    self.q.put(("gpu_status", gr.detect_nvidia(), gr.pack_status()))
+                except Exception:                              # noqa: BLE001
+                    logging.exception("gpu status")
+            threading.Thread(target=job, daemon=True).start()
+
+        def check_gpu_again(self):
+            if self.gpu_busy:
+                return
+            self.gpu_status.set("Checking ...")
+
+            def job():
+                try:
+                    if gr.pack_status()["installed"]:
+                        gr.recheck_pack(lambda m: None)
+                except Exception as exc:                       # noqa: BLE001
+                    self.q.put(("gpu_log", f"Check failed: {exc}"))
+                self.q.put(("gpu_status", gr.detect_nvidia(), gr.pack_status()))
+            threading.Thread(target=job, daemon=True).start()
+
+        def install_gpu(self):
+            if self.gpu_busy:
+                return
+            if self.worker and self.worker.is_alive():
+                messagebox.showinfo("StemExtractor", "Wait until the current separation has finished.")
+                return
+            if not messagebox.askyesno("Download GPU support",
+                                       f"This downloads about {gr.DOWNLOAD_GB:.0f} GB (PyTorch with CUDA and helper libraries) "
+                                       f"and needs about {gr.NEEDED_FREE_GB} GB of free disk space.\n\nContinue?"):
+                return
+            self.gpu_busy = True
+            self.gpu_cancel.clear()
+            self.gpu_install_btn.configure(state="disabled")
+            self.gpu_remove_btn.configure(state="disabled")
+            self.gpu_check_btn.configure(state="disabled")
+            self.gpu_cancel_btn.configure(state="normal")
+            self.gpu_bar.start(12)
+            self.gpu_status.set("Downloading GPU support. You can keep this window open or minimized.")
+
+            def job():
+                try:
+                    info = gr.install_pack(lambda m: self.q.put(("gpu_log", m)),
+                                           lambda f, m: self.q.put(("gpu_stage", m)), self.gpu_cancel)
+                    self.q.put(("gpu_done", info, None))
+                except gr.Cancelled:
+                    self.q.put(("gpu_done", None, "cancelled"))
+                except Exception as exc:                       # noqa: BLE001
+                    logging.exception("gpu install")
+                    self.q.put(("gpu_done", None, str(exc)))
+            threading.Thread(target=job, daemon=True).start()
+
+        def remove_gpu(self):
+            if self.gpu_busy or (self.worker and self.worker.is_alive()):
+                messagebox.showinfo("StemExtractor", "Wait until the current work has finished.")
+                return
+            if not messagebox.askyesno("Remove GPU support", "Delete the downloaded GPU files? You can download them again later."):
+                return
+            try:
+                gr.remove_pack()
+                self._gpu_log("GPU support removed.")
+            except Exception as exc:                           # noqa: BLE001
+                messagebox.showerror("Remove GPU support", str(exc))
+            self._refresh_gpu_status()
+
+        def _apply_gpu_status(self, nv, st):
+            text, can_install, can_remove = gr.describe(nv, st)
+            self.gpu_status.set(text)
+            idle = not self.gpu_busy
+            self.gpu_install_btn.configure(state="normal" if (can_install and idle) else "disabled")
+            self.gpu_remove_btn.configure(state="normal" if (can_remove and idle) else "disabled")
+            self.gpu_check_btn.configure(state="normal" if idle else "disabled")
+
         def _build_about(self):
             f = self.about
             txt = tk.Text(f, wrap="word", height=20)
@@ -305,7 +514,8 @@ def run_gui() -> int:
             lines = [f"StemExtractor {APP_VERSION}", "",
                      "Runs on your PC (CPU). Songs never leave your computer unless you turn on MVSEP cloud.",
                      "The first time you use a model it is downloaded once (about 50-400 MB) and then kept.",
-                     "Separating a song on a CPU can take from under a minute (Fast) to 10+ minutes (Best quality).", "",
+                     "Separating a song on a CPU can take from under a minute (Fast) to 10+ minutes (Best quality).",
+                     "With an NVIDIA graphics card, open the NVIDIA GPU tab to download GPU support and speed this up.", "",
                      "Architectures:"]
             for a, where, note in mr.ARCHITECTURE_NOTES:
                 lines.append(f" - {a}: {where}. {note}")
@@ -450,6 +660,7 @@ def run_gui() -> int:
             chosen = [s for s, v in self.stem_vars.items() if v.get()]
             self.cfg.selected_stems = [] if len(chosen) == len(self.stem_vars) else chosen
             self.cfg.last_preset = p.id
+            self.cfg.use_gpu = self.use_gpu_var.get()
 
         # -- running -------------------------------------------------------
         def start(self):
@@ -501,7 +712,7 @@ def run_gui() -> int:
                         outs = s.process_file(f, preset)
                         outputs += outs
                         ok += 1
-                        self.q.put(("log", f"    saved {len(outs)} stem(s)"))
+                        self.q.put(("log", f"    saved {len(outs)} stem(s) - {s.last_device}"))
                     except sp.Cancelled:
                         break
                     except Exception as exc:          # noqa: BLE001
@@ -526,6 +737,29 @@ def run_gui() -> int:
                         self.catalog = m[1]
                         if self.catalog:
                             self._fill_presets()
+                    elif m[0] == "gpu_status":
+                        self._apply_gpu_status(m[1], m[2])
+                    elif m[0] == "gpu_log":
+                        self._gpu_log(m[1])
+                    elif m[0] == "gpu_stage":
+                        self.gpu_status.set(m[1])
+                        self._gpu_log("== " + m[1])
+                    elif m[0] == "gpu_done":
+                        self.gpu_busy = False
+                        self.gpu_bar.stop()
+                        self.gpu_cancel_btn.configure(state="disabled")
+                        _, info, err = m
+                        if err == "cancelled":
+                            self._gpu_log("Download cancelled. Nothing was kept.")
+                        elif err:
+                            self._gpu_log("FAILED: " + err)
+                            messagebox.showerror("GPU support", err)
+                        elif info.get("cuda_available"):
+                            messagebox.showinfo("GPU support", f"GPU support is ready: {info.get('device')}.")
+                        else:
+                            messagebox.showwarning("GPU support", "Installed, but the card cannot be used yet: "
+                                                   f"{info.get('cuda_error') or 'unknown reason'}\n\nStemExtractor will keep using the processor.")
+                        self._refresh_gpu_status()
                     elif m[0] == "done":
                         _, ok, failed, total = m
                         self.start_btn.configure(state="normal")
@@ -552,6 +786,14 @@ def run_gui() -> int:
 
 
 def main() -> int:
+    if "--worker-serve" in sys.argv:
+        return gr.worker_serve()
+    if "--gpu-check" in sys.argv:
+        return run_gpu_check()
+    if "--install-gpu" in sys.argv:
+        return run_install_gpu()
+    if "--remove-gpu" in sys.argv:
+        return run_remove_gpu()
     if "--selftest" in sys.argv:
         return run_selftest()
     if "--separate" in sys.argv:

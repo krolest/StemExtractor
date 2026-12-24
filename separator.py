@@ -17,14 +17,18 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 import export_config as ec
+import gpu_runtime
 import model_registry as mr
 
 AUDIO_EXTS = {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aiff", ".aif", ".mp4", ".mkv", ".webm"}
 ProgressFn = Callable[[float, str], None]   # fraction 0..1, message
 
 
-class Cancelled(Exception):
-    pass
+Cancelled = gpu_runtime.Cancelled
+
+
+class UserError(RuntimeError):
+    """A problem with the user's settings or files (never worth retrying on the GPU or CPU)."""
 
 
 def models_dir() -> Path:
@@ -59,8 +63,14 @@ class StemSeparator:
     """Wraps audio_separator.Separator and keeps the loaded model between files."""
 
     def __init__(self, cfg: ec.ExportConfig, progress: Optional[ProgressFn] = None,
-                 cancel: Optional[threading.Event] = None):
+                 cancel: Optional[threading.Event] = None, gpu: Optional[bool] = None):
         self.cfg = cfg
+        # gpu=None follows the Settings checkbox; the GPU helper process itself passes gpu=False
+        self.gpu = cfg.use_gpu if gpu is None else gpu
+        self._worker: Optional[gpu_runtime.GpuWorker] = None
+        self._gpu_disabled = False
+        self.last_device = "CPU"
+        self.last_via_worker = False
         self.progress = progress or (lambda f, m: None)
         self.cancel = cancel or threading.Event()
         self._sep = None
@@ -111,6 +121,24 @@ class StemSeparator:
         if not src_path.is_file():
             raise FileNotFoundError(f"File not found: {src}")
         self.cfg.validate()
+        self.last_device, self.last_via_worker = "CPU", False
+
+        if preset.is_local and self.gpu and not self._gpu_disabled and gpu_runtime.pack_usable():
+            self._check_cancel()
+            try:
+                return self._process_gpu(src_path, preset)
+            except Cancelled:
+                raise
+            except gpu_runtime.GpuError as exc:
+                self._drop_worker()
+                if not exc.fallback:
+                    raise UserError(str(exc)) from None
+                if not exc.oom:
+                    self._gpu_disabled = True                  # do not keep retrying a broken GPU setup
+                why = "the graphics card ran out of memory" if exc.oom else str(exc)[:200]
+                self.progress(0.05, f"GPU not used for this song ({why}). Using the processor instead.")
+                self.last_device = "CPU (GPU failed)"
+
         track = ec.safe_name(src_path.stem)
         dest = Path(self.cfg.output_dir)
         if self.cfg.subfolder_per_track:
@@ -149,9 +177,28 @@ class StemSeparator:
                                            preset.id, self.cfg, self.ffmpeg))
         if not exported:
             names = ", ".join(ec.parse_stem(p.name) for p in outs)
-            raise RuntimeError(f"None of the stems you ticked were produced (model made: {names}).")
+            raise UserError(f"None of the stems you ticked were produced (model made: {names}).")
         self.progress(1.0, f"Done: {src_path.name}")
         return exported
+
+    def _process_gpu(self, src_path: Path, preset: mr.Preset) -> List[str]:
+        if self._worker is None or not self._worker.alive():
+            self.progress(0.01, "Starting the GPU helper ...")
+            w = gpu_runtime.GpuWorker()
+            w.start()
+            self._worker = w
+        ev = self._worker.separate(str(src_path), preset.id, self.cfg, self.progress)
+        files = ev.get("files") or []
+        if not files:
+            raise gpu_runtime.GpuError("The GPU helper returned no files.")
+        self.last_via_worker = True
+        self.last_device = f"GPU: {ev.get('gpu') or 'NVIDIA'}" if ev.get("device") == "cuda" else "CPU (via helper)"
+        return files
+
+    def _drop_worker(self):
+        w, self._worker = self._worker, None
+        if w is not None:
+            w.close()
 
     def _process_cloud(self, src: Path, preset: mr.Preset, dest: Path, track: str) -> List[str]:
         if not self.cfg.mvsep_enabled:
@@ -168,6 +215,7 @@ class StemSeparator:
         return exported
 
     def close(self):
+        self._drop_worker()
         shutil.rmtree(self._work, ignore_errors=True)
 
 

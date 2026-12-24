@@ -60,3 +60,17 @@ begin
   if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) then
     Result := (Installed <> 1);
 end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    DataDir := ExpandConstant('{localappdata}\StemExtractor');
+    if (not UninstallSilent) and DirExists(DataDir) then
+      if MsgBox('Also delete the downloaded separation models, GPU support files and settings?' + #13#10 +
+                'They can take several GB (' + DataDir + ').', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        DelTree(DataDir, True, True, True);
+  end;
+end;

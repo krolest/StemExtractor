@@ -8,6 +8,8 @@ StemExtractor bundles or downloads the following open-source components.
 - PyTorch (BSD-3), ONNX Runtime (MIT), librosa (ISC), NumPy, SciPy, SoundFile
 - FFmpeg (LGPL/GPL build from BtbN or gyan.dev; separate executable in the bin folder) https://ffmpeg.org
 - tkinterdnd2 (MIT)
+- uv (MIT / Apache-2.0) https://github.com/astral-sh/uv - bundled; builds the optional GPU environment
+- Optional GPU pack (downloaded only when the user asks, from pypi.org and download.pytorch.org): CPython (PSF), PyTorch with NVIDIA CUDA/cuDNN libraries (BSD-3 / NVIDIA license terms), ONNX Runtime GPU (MIT)
 - Microsoft Visual C++ Redistributable (installed only if missing)
 
 Separation models are NOT inside the installer. They are downloaded once, on first use, to

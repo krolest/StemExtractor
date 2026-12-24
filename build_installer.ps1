@@ -15,6 +15,12 @@ if (-not ((Test-Path "bin\ffmpeg.exe") -and (Test-Path "bin\ffprobe.exe"))) {
   Expand-Archive $zip -DestinationPath .cache\ffmpeg -Force
   Get-ChildItem .cache\ffmpeg -Recurse -Include ffmpeg.exe, ffprobe.exe | Copy-Item -Destination bin -Force
 }
+if (-not (Test-Path "bin\uv.exe")) {
+  New-Item -ItemType Directory -Force -Path bin, .cache | Out-Null
+  Invoke-WebRequest "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip" -OutFile .cache\uv.zip
+  Expand-Archive .cache\uv.zip -DestinationPath .cache\uv -Force
+  Copy-Item .cache\uv\uv.exe bin\uv.exe -Force
+}
 if (-not (Test-Path "redist\vc_redist.x64.exe")) {
   New-Item -ItemType Directory -Force -Path redist | Out-Null
   Invoke-WebRequest "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile "redist\vc_redist.x64.exe"
