@@ -36,6 +36,8 @@ if os.path.isdir("bin"):
 # The optional GPU helper runs these sources with a separate Python, so they ship as plain files too.
 for src in ("app.py", "export_config.py", "model_registry.py", "separator.py", "gpu_runtime.py"):
     datas.append((src, "worker"))
+if os.path.isfile("version.txt"):
+    datas.append(("version.txt", "."))
 if os.path.isfile("THIRD_PARTY_NOTICES.txt"):
     datas.append(("THIRD_PARTY_NOTICES.txt", "."))
 

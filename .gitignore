@@ -8,3 +8,4 @@ redist/
 *.log
 selftest.json
 smoke-*
+version.txt

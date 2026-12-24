@@ -15,7 +15,26 @@ import sys
 import threading
 import traceback
 
-APP_VERSION = os.environ.get("STEMEXTRACTOR_VERSION", "0.1.0")
+if not getattr(sys, "frozen", False):
+    # Run by the GPU environment's Python (embedded Python ignores the script folder): find our modules.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+def _read_version() -> str:
+    v = os.environ.get("STEMEXTRACTOR_VERSION")
+    if v:
+        return v
+    here = [getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(__file__))]
+    for d in here:
+        try:
+            with open(os.path.join(d, "version.txt"), encoding="utf-8") as fh:
+                return fh.read().strip() or "dev"
+        except OSError:
+            continue
+    return "dev"
+
+
+APP_VERSION = _read_version()
 
 
 def _fix_std_streams():

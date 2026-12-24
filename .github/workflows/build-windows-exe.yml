@@ -28,6 +28,7 @@ jobs:
           if ($env:GITHUB_REF -like 'refs/tags/v*') { $v = $env:GITHUB_REF_NAME.TrimStart('v') } else { $v = "0.1.$env:GITHUB_RUN_NUMBER" }
           "version=$v" >> $env:GITHUB_OUTPUT
           "STEMEXTRACTOR_VERSION=$v" >> $env:GITHUB_ENV
+          Set-Content -Path version.txt -Value $v -Encoding ascii -NoNewline
           Write-Host "Version: $v"
 
       - name: Set up Python

@@ -10,6 +10,7 @@ back to the processor, so GPU support can never make the app worse than the CPU 
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import queue
@@ -19,6 +20,8 @@ import sys
 import tempfile
 import threading
 import traceback
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -32,6 +35,8 @@ TORCH_PIN = "2.11.0"
 TORCHVISION_PIN = "0.26.0"
 ONNXRUNTIME_GPU_PIN = "1.24.4"     # newest onnxruntime-gpu built for CUDA 12.x (1.28+ need CUDA 13)
 AUDIO_SEPARATOR_PIN = "0.49.1"     # keep equal to requirements.txt
+EMBED_URL = f"https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip"
+EMBED_SHA256 = "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b"
 PYPI_INDEX = "https://pypi.org/simple"
 PYTORCH_INDEX = f"https://download.pytorch.org/whl/{CUDA_TAG}"
 DOWNLOAD_GB = 3.2
@@ -73,10 +78,20 @@ def pack_file() -> Path:
     return gpu_root() / "pack.json"
 
 
+def embed_dir() -> Path:
+    return gpu_root() / "py"
+
+
+def site_dir() -> Path:
+    return gpu_root() / "site-packages"
+
+
 def env_python() -> Path:
     override = os.environ.get("STEMEXTRACTOR_GPU_PYTHON")      # used by tests
     if override:
         return Path(override)
+    if embed_dir().joinpath("python.exe").is_file():           # Windows: python.org embeddable Python
+        return embed_dir() / "python.exe"
     d = env_dir()
     return d / "Scripts" / "python.exe" if os.name == "nt" else d / "bin" / "python"
 
@@ -258,6 +273,55 @@ def run_gpu_check(python: Path) -> Dict:
         shutil.rmtree(out.parent, ignore_errors=True)
 
 
+def _download(url: str, dest: Path, log: LogFn, cancel: Optional[threading.Event]) -> str:
+    """Download url to dest, return its SHA-256. Retries twice."""
+    last = ""
+    for attempt in (1, 2, 3):
+        try:
+            h = hashlib.sha256()
+            req = urllib.request.Request(url, headers={"User-Agent": "StemExtractor"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as fh:
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        raise Cancelled()
+                    chunk = resp.read(1 << 16)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    fh.write(chunk)
+            return h.hexdigest()
+        except Cancelled:
+            raise
+        except Exception as exc:                               # noqa: BLE001
+            last = f"{type(exc).__name__}: {exc}"
+            log(f"Download attempt {attempt} failed: {last}")
+    raise GpuError(f"Could not download {url}: {last}", fallback=False)
+
+
+def _setup_embedded_python(log: LogFn, cancel: Optional[threading.Event]) -> Path:
+    """Unpack python.org's embeddable Python 3.11 (no links or junctions, works under strict Windows rules)."""
+    root, d = gpu_root(), embed_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    zpath = root / "python-embed.zip"
+    digest = _download(EMBED_URL, zpath, log, cancel)
+    if digest != EMBED_SHA256:
+        raise GpuError("The downloaded Python package did not match its checksum. Try again later.", fallback=False)
+    d.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zpath) as zf:
+        zf.extractall(d)
+    zpath.unlink(missing_ok=True)
+    site_dir().mkdir(parents=True, exist_ok=True)
+    pth = next(d.glob("python*._pth"))
+    zip_name = next(d.glob("python*.zip")).name
+    # sys.path for the embedded Python: its own zip, its folder, our site-packages. No `import site`
+    # (it would add the user's other Python packages and could hide conflicts).
+    pth.write_text("\n".join([zip_name, ".", "..\\site-packages", ""]), encoding="utf-8")
+    py = d / "python.exe"
+    if not py.is_file():
+        raise GpuError("The embedded Python is incomplete.", fallback=False)
+    return py
+
+
 def install_pack(log: LogFn, progress: ProgressFn, cancel: Optional[threading.Event] = None,
                  require_gpu: bool = True) -> Dict:
     nv = detect_nvidia()
@@ -285,15 +349,30 @@ def install_pack(log: LogFn, progress: ProgressFn, cancel: Optional[threading.Ev
     })
     try:
         progress(0.03, f"Step 1 of 3: preparing Python {PYTHON_VERSION} ...")
-        log(f"Preparing Python {PYTHON_VERSION} (downloaded once, about 30 MB)")
-        rc, tail = _run_streaming([uv, "venv", str(env_dir()), "--python", PYTHON_VERSION], env, log, cancel)
-        if rc != 0:
-            raise GpuError(f"Could not prepare Python (exit {rc}): " + " | ".join(tail[-3:]), fallback=False)
-        py = env_python()
+        py: Optional[Path] = None
+        target: List[str] = []
+        if os.name == "nt":
+            try:
+                log("Preparing Python 3.11 (python.org embeddable package, about 11 MB)")
+                py = _setup_embedded_python(log, cancel)
+                target = ["--target", str(site_dir())]
+            except Cancelled:
+                raise
+            except Exception as exc:                           # noqa: BLE001
+                log(f"Embedded Python failed ({exc}). Trying the uv-managed Python instead.")
+                shutil.rmtree(embed_dir(), ignore_errors=True)
+                shutil.rmtree(site_dir(), ignore_errors=True)
+                py, target = None, []
+        if py is None:
+            log(f"Preparing Python {PYTHON_VERSION} with uv (about 30 MB)")
+            rc, tail = _run_streaming([uv, "venv", str(env_dir()), "--python", PYTHON_VERSION], env, log, cancel)
+            if rc != 0:
+                raise GpuError(f"Could not prepare Python (exit {rc}): " + " | ".join(tail[-3:]), fallback=False)
+            py = env_python()
 
         progress(0.10, f"Step 2 of 3: downloading GPU libraries (about {DOWNLOAD_GB:.0f} GB, this takes a while) ...")
         log("Downloading PyTorch with CUDA, ONNX Runtime GPU and the separation library")
-        cmd = [uv, "pip", "install", "--python", str(py),
+        cmd = [uv, "pip", "install", "--python", str(py), *target,
                "--index-url", PYPI_INDEX, "--extra-index-url", PYTORCH_INDEX, "--index-strategy", "unsafe-best-match",
                f"torch=={TORCH_PIN}+{CUDA_TAG}", f"torchvision=={TORCHVISION_PIN}+{CUDA_TAG}",
                f"onnxruntime-gpu=={ONNXRUNTIME_GPU_PIN}", f"audio-separator[gpu]=={AUDIO_SEPARATOR_PIN}", "requests"]
