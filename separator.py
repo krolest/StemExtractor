@@ -5,6 +5,7 @@ Everything here is GUI-free so it can be run from the command line
 """
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import logging
 import os
@@ -187,7 +188,9 @@ class StemSeparator:
             w = gpu_runtime.GpuWorker()
             w.start()
             self._worker = w
-        ev = self._worker.separate(str(src_path), preset.id, self.cfg, self.progress)
+        # The helper runs in another working folder, so it must get absolute paths.
+        job_cfg = dataclasses.replace(self.cfg, output_dir=str(Path(self.cfg.output_dir).expanduser().resolve()))
+        ev = self._worker.separate(str(src_path.resolve()), preset.id, job_cfg, self.progress)
         files = ev.get("files") or []
         if not files:
             raise gpu_runtime.GpuError("The GPU helper returned no files.")
